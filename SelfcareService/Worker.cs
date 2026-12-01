@@ -7,6 +7,10 @@ using System.Security.Cryptography;
 using System.Globalization;
 using System.Collections;
 #if WINDOWS
+using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text.Json.Serialization;
 using AudioSwitcher.AudioApi.CoreAudio;
 using System.Management;
 #if NETFRAMEWORK || NET5_0_WINDOWS || NET6_0_WINDOWS || NET7_0_WINDOWS || NET8_0_WINDOWS || NET9_0_WINDOWS
@@ -52,6 +56,7 @@ public class Worker : BackgroundService
     {
         _logger.LogInformation("Selfcare Service starting...");
 
+#if !WINDOWS
         // Initialize secure authentication
         _secureAuth = new SecureAuthenticator();
         _secureAuth.Initialize();
@@ -61,6 +66,7 @@ public class Worker : BackgroundService
 
         // Write port to file for Rust binaries to discover
         await WritePortFile();
+#endif
 
         // Start uptime monitoring
         StartUptimeMonitoring();
@@ -85,6 +91,9 @@ public class Worker : BackgroundService
             }
         });
 
+#if WINDOWS
+        await ServeLocalPipe(stoppingToken);
+#else
         // Start accepting connections
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -102,7 +111,110 @@ public class Worker : BackgroundService
                 await Task.Delay(1000, stoppingToken);
             }
         }
+#endif
     }
+
+#if WINDOWS
+    private static readonly JsonSerializerOptions PipeJson = new()
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+    };
+
+    private async Task ServeLocalPipe(CancellationToken stoppingToken)
+    {
+        var security = new PipeSecurity();
+        security.SetAccessRuleProtection(true, false);
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+            PipeAccessRights.FullControl, AccessControlType.Deny));
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            PipeAccessRights.FullControl, AccessControlType.Allow));
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),
+            PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize, AccessControlType.Allow));
+
+        using var pipe = NamedPipeServerStreamAcl.Create(
+            "MTNI.SelfCare.Service.v2", PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 4096, 4096, security);
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            await pipe.WaitForConnectionAsync(stoppingToken);
+            try
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                deadline.CancelAfter(TimeSpan.FromSeconds(5));
+                var cancellationToken = deadline.Token;
+                var request = new byte[512];
+                var next = new byte[1];
+                var length = 0;
+                while (length < request.Length &&
+                       await pipe.ReadAsync(next.AsMemory(), cancellationToken) == 1 &&
+                       next[0] != (byte)'\n')
+                {
+                    request[length++] = next[0];
+                }
+
+                if (length == 0)
+                    continue;
+                var response = length < request.Length && next[0] == (byte)'\n'
+                    ? ProcessLocalRequest(request.AsMemory(0, length))
+                    : LocalRequestDenied();
+                await pipe.WriteAsync(Encoding.UTF8.GetBytes(response + "\n"), cancellationToken);
+                await pipe.ReadAsync(next.AsMemory(), cancellationToken);
+            }
+            catch (IOException)
+            {
+            }
+            catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+            {
+            }
+            finally
+            {
+                pipe.Disconnect();
+            }
+        }
+    }
+
+    private string ProcessLocalRequest(ReadOnlyMemory<byte> request)
+    {
+        try
+        {
+            var operation = JsonSerializer.Deserialize<ServiceRequest>(request.Span, PipeJson);
+            if (operation == null || operation.Command != null ||
+                operation.Arguments != null || operation.Data != null)
+                return LocalRequestDenied();
+
+            return operation.Type switch
+            {
+                "GetSystemStatus" => LocalStatus(JsonSerializer.Serialize(new { ServiceRunning = true })),
+                "CheckPrivileges" => LocalStatus(IsRunningElevated() ? "true" : "false"),
+                "GetUptimeStatus" => LocalStatus(JsonSerializer.Serialize(new
+                {
+                    TotalHours = TimeSpan.FromMilliseconds(Environment.TickCount64).TotalHours
+                })),
+                _ => LocalRequestDenied()
+            };
+        }
+        catch (JsonException)
+        {
+            return LocalRequestDenied();
+        }
+    }
+
+    private static string LocalStatus(string output) => JsonSerializer.Serialize(new ServiceResponse
+    {
+        Success = true,
+        Message = "Status retrieved",
+        Output = output
+    });
+
+    private static string LocalRequestDenied() => JsonSerializer.Serialize(new ServiceResponse
+    {
+        Success = false,
+        Message = "Request denied by the SelfCare service"
+    });
+#endif
 
     private async Task StartTcpListener(CancellationToken cancellationToken)
     {
